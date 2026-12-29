@@ -91,8 +91,8 @@ npm run tauri build
 
 Installers land in:
 
-- `src-tauri/target/release/bundle/nsis/`
-- `src-tauri/target/release/bundle/msi/`
+- `target/release/bundle/nsis/`
+- `target/release/bundle/msi/`
 
 CI on `windows-latest` builds the same artifacts and uploads them from the workflow run.
 
