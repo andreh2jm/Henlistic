@@ -1,0 +1,90 @@
+//! Loopback JSON-lines control server.
+
+use crate::backend::{native_backend, Backend};
+use crate::protocol::Request;
+use crate::redact::redact_request_for_log;
+use rand::RngCore;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+pub fn random_token() -> String {
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn bind_local() -> std::io::Result<(TcpListener, u16)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+pub fn serve(listener: TcpListener, token: String) -> std::io::Result<()> {
+    let backend = Arc::new(Mutex::new(native_backend()));
+    for stream in listener.incoming() {
+        let stream = stream?;
+        let token = token.clone();
+        let backend = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            let _ = handle_client(stream, &token, backend);
+        });
+    }
+    Ok(())
+}
+
+fn handle_client(
+    stream: TcpStream,
+    token: &str,
+    backend: Arc<Mutex<Box<dyn Backend>>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let reply = match serde_json::from_str::<Request>(&line) {
+        Ok(req) if req.token == token => dispatch(&req, backend),
+        Ok(_) => json!({"error": "unauthorized"}),
+        Err(e) => json!({"error": format!("bad request: {e}")}),
+    };
+    let mut stream = stream;
+    writeln!(stream, "{reply}")?;
+    Ok(())
+}
+
+fn dispatch(req: &Request, backend: Arc<Mutex<Box<dyn Backend>>>) -> Value {
+    eprintln!("{}", redact_request_for_log(&req.op, &req.text));
+    let mut backend = backend.lock().expect("backend lock");
+    let result: Result<Value, String> = match req.op.as_str() {
+        "screenshot" => backend.screenshot().map(|s| serde_json::to_value(s).unwrap()),
+        "click" => backend
+            .click(req.x, req.y, if req.button.is_empty() { "left" } else { &req.button })
+            .map(|_| json!({"ok": true})),
+        "type" => backend.type_text(&req.text).map(|_| json!({"ok": true})),
+        "hotkey" => backend.hotkey(&req.keys).map(|_| json!({"ok": true})),
+        "scroll" => backend
+            .scroll(
+                if req.direction.is_empty() {
+                    "down"
+                } else {
+                    &req.direction
+                },
+                if req.amount == 0 { 3 } else { req.amount },
+            )
+            .map(|_| json!({"ok": true})),
+        "open_app" => backend.open_app(&req.name).map(|_| json!({"ok": true})),
+        "focus_window" => backend.focus_window(&req.name).map(|_| json!({"ok": true})),
+        "list_windows" => backend
+            .list_windows()
+            .map(|w| json!({"windows": w})),
+        other => Err(format!("unknown op {other}")),
+    };
+    match result {
+        Ok(v) => v,
+        Err(e) => json!({"error": e}),
+    }
+}
