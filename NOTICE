@@ -1,0 +1,20 @@
+Solus
+Copyright 2026 Alphonso Henry / Henlistic Group LLC
+
+This product is licensed under the Apache License, Version 2.0.
+
+Solus was designed after studying two open-source desktop agents. Solus is a
+rebuild: it does not vendor those projects. Architecture and safety ideas were
+informed by:
+
+  openSkydive
+  Copyright ThinkFlowLab
+  Licensed under the Apache License, Version 2.0
+  https://github.com/ThinkFlowLab/openSkydive
+
+  Freefall
+  Copyright (c) 2026 Freefall contributors
+  Licensed under the MIT License
+  https://github.com/walidboulanouar/freefall
+
+See THIRD_PARTY_NOTICES.md for license texts and attribution.
