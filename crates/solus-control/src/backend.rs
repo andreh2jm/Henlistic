@@ -12,6 +12,8 @@ pub trait Backend: Send {
     fn scroll(&mut self, direction: &str, amount: i32) -> Result<(), String>;
     fn open_app(&mut self, name: &str) -> Result<(), String>;
     fn focus_window(&mut self, name: &str) -> Result<(), String>;
+    fn wait_for_window(&mut self, name: &str, timeout_s: f32) -> Result<(), String>;
+    fn foreground_title(&mut self) -> Result<String, String>;
     fn list_windows(&mut self) -> Result<Vec<WindowInfo>, String>;
 }
 
@@ -64,6 +66,13 @@ impl Backend for FakeBackend {
     fn focus_window(&mut self, name: &str) -> Result<(), String> {
         self.focused = name.to_string();
         Ok(())
+    }
+    fn wait_for_window(&mut self, name: &str, _timeout_s: f32) -> Result<(), String> {
+        self.focused = name.to_string();
+        Ok(())
+    }
+    fn foreground_title(&mut self) -> Result<String, String> {
+        Ok(self.focused.clone())
     }
     fn list_windows(&mut self) -> Result<Vec<WindowInfo>, String> {
         Ok(vec![WindowInfo {

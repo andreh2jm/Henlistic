@@ -65,6 +65,7 @@ Rules:
 - Prefer named UI elements from the accessibility list.
 - Never invent password values. Never ask to type into a password field.
 - Keep plans short. Stop with kind=done when the task is finished.
+- A task such as "open notepad and type hello world" needs both open_app and type steps, then done.
 - Coordinates are pixels on the screenshot.
 """
 

@@ -124,6 +124,15 @@ def handle(session: Session, method: str, params: dict[str, Any]) -> Any:
         save_settings(settings)
         session.settings = settings
         return settings.to_json()
+    if method == "set_api_key":
+        import os
+
+        key = str(params.get("key") or "").strip()
+        if key:
+            os.environ["XAI_API_KEY"] = key
+        else:
+            os.environ.pop("XAI_API_KEY", None)
+        return {"ok": True, "present": bool(key)}
     if method == "escape":
         import time
 

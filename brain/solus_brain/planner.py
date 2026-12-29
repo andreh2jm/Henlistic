@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -12,6 +13,7 @@ from .apps import is_safe_app_name
 from .desktop import Desktop, Frame
 from .instant import parse_instant
 from .killswitch import KillSwitch
+from .logfile import write_log
 from .models import FAST_SYSTEM, PLANNER_SYSTEM, ChatModel
 from .redact import redact, safe_action_for_log
 from .safety import Action, SessionGuard, Verdict, apply_confirmation, check_session, classify
@@ -115,6 +117,7 @@ class PlannerLoop:
         self.gate = ChangeGate(threshold=change_threshold)
         self.use_fast_model = use_fast_model
         self.kill = kill
+        self.target_window = ""
 
     def halted(self) -> bool:
         if self.kill is not None and self.kill.stopped:
@@ -125,6 +128,30 @@ class PlannerLoop:
         safe = redact(message)
         self.log(safe)
         self.emit({"event": "log", "message": safe})
+        write_log(safe)
+
+    def _ensure_target_foreground(self, action: Action) -> None:
+        name = action.app or action.target or self.target_window
+        if action.kind in {"click", "type", "write", "paste", "hotkey"}:
+            name = self.target_window or name
+        if not name or name == "pointer":
+            name = self.target_window
+        if not name:
+            raise RuntimeError("no target window to focus before input")
+        started = time.time()
+        last_error = ""
+        for _ in range(8):
+            try:
+                self.desktop.focus_window(name)
+                title = self.desktop.foreground_title()
+                if name.lower() in title.lower() or title.lower() in name.lower():
+                    write_log(f"focused {name} in {time.time() - started:.2f}s")
+                    return
+                last_error = f"foreground is {title or 'unknown'}"
+            except Exception as exc:  # noqa: BLE001
+                last_error = str(exc)
+            time.sleep(0.15)
+        raise RuntimeError(f"could not focus {name} before {action.kind}: {last_error}")
 
     def observe(self) -> Frame:
         frame = self.desktop.screenshot()
@@ -219,8 +246,12 @@ class PlannerLoop:
             if not is_safe_app_name(name):
                 raise RuntimeError("app name rejected")
             self.desktop.open_app(name)
+            self.desktop.wait_for_window(name)
+            self.target_window = name
         elif kind == "focus_window":
-            self.desktop.focus_window(action.app or action.target)
+            name = action.app or action.target
+            self.desktop.wait_for_window(name)
+            self.target_window = name
         elif kind in {"screenshot", "wait", "done", "list_windows"}:
             return
         else:
@@ -247,15 +278,27 @@ class PlannerLoop:
             self.guard.note(f"dry {action.kind}")
             self.emit({"event": "step", "mode": "dry-run", "action": logged, "reason": verdict.reason})
             return verdict
-        self.execute(action)
+        started = time.time()
+        try:
+            if action.kind in {"click", "type", "write", "paste", "hotkey"}:
+                self._ensure_target_foreground(action)
+            self.execute(action)
+        except Exception as exc:  # noqa: BLE001
+            message = redact(str(exc))
+            self._log(f"step failed: {action.summary()} ({message})")
+            return Verdict("deny", message, action)
         self.guard.actions_taken += 1
         self.guard.note(f"did {action.kind}")
-        self._log(f"did {action.summary()}")
+        self._log(f"did {action.summary()} in {time.time() - started:.2f}s")
         self.emit({"event": "step", "mode": "live", "action": logged, "reason": verdict.reason})
         return verdict
 
     def run(self, task: str) -> RunResult:
         self._log(f"task start dry_run={self.dry_run} cap={self.guard.action_cap}")
+        try:
+            self.target_window = self.desktop.foreground_title()
+        except Exception:  # noqa: BLE001
+            self.target_window = ""
         if self.halted():
             return RunResult(False, self.guard.stop_reason or "stopped", dry_run=self.dry_run, stopped=True)
         try:

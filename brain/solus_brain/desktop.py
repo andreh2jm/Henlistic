@@ -53,6 +53,8 @@ class Desktop(Protocol):
     def scroll(self, direction: str, amount: int = 3) -> None: ...
     def open_app(self, name: str) -> None: ...
     def focus_window(self, name: str) -> None: ...
+    def wait_for_window(self, name: str, timeout_s: float = 5.0) -> None: ...
+    def foreground_title(self) -> str: ...
     def list_windows(self) -> list[WindowInfo]: ...
 
 
@@ -130,9 +132,23 @@ class FakeDesktop:
         ]
 
     def focus_window(self, name: str) -> None:
+        if not any(name.lower() in w.title.lower() for w in self.windows):
+            self.windows.insert(0, WindowInfo(name, 11, False))
         self.focused = name
         for w in self.windows:
             w.focused = name.lower() in w.title.lower()
+
+    def wait_for_window(self, name: str, timeout_s: float = 5.0) -> None:
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if any(name.lower() in w.title.lower() for w in self.windows):
+                self.focus_window(name)
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"window did not appear: {name}")
+
+    def foreground_title(self) -> str:
+        return self.focused
 
     def list_windows(self) -> list[WindowInfo]:
         return list(self.windows)
@@ -204,6 +220,16 @@ class ControlClient:
 
     def focus_window(self, name: str) -> None:
         self._call("focus_window", name=name)
+        title = self.foreground_title()
+        if name.lower() not in title.lower():
+            raise RuntimeError(f"window {name} is not in the foreground")
+
+    def wait_for_window(self, name: str, timeout_s: float = 5.0) -> None:
+        self._call("wait_for_window", name=name, timeout_s=timeout_s)
+
+    def foreground_title(self) -> str:
+        reply = self._call("foreground")
+        return str(reply.get("title") or "")
 
     def list_windows(self) -> list[WindowInfo]:
         reply = self._call("list_windows")

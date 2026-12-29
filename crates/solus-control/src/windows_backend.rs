@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
     UIA_EditControlTypeId,
@@ -221,6 +222,83 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     TRUE
 }
 
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+fn foreground_title() -> String {
+    window_title(unsafe { GetForegroundWindow() })
+}
+
+fn find_window(name: &str) -> Option<HWND> {
+    let needle = name.to_lowercase();
+    list_windows_win()
+        .into_iter()
+        .find(|w| w.title.to_lowercase().contains(&needle))
+        .and_then(|_| {
+            struct Find {
+                needle: String,
+                hwnd: HWND,
+            }
+            unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let state = &mut *(lparam.0 as *mut Find);
+                let title = window_title(hwnd).to_lowercase();
+                if !title.is_empty() && title.contains(&state.needle) {
+                    state.hwnd = hwnd;
+                    return BOOL(0);
+                }
+                TRUE
+            }
+            let mut find = Find {
+                needle,
+                hwnd: HWND::default(),
+            };
+            unsafe {
+                let _ = EnumWindows(Some(find_proc), LPARAM(&mut find as *mut _ as isize));
+            }
+            if find.hwnd.0.is_null() {
+                None
+            } else {
+                Some(find.hwnd)
+            }
+        })
+}
+
+fn focus_named(name: &str) -> Result<(), String> {
+    let hwnd = find_window(name).ok_or_else(|| format!("no window matching {name}"))?;
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let foreground = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_thread = GetWindowThreadProcessId(foreground, Some(&mut fg_pid));
+        let current = GetCurrentThreadId();
+        if fg_thread != 0 && fg_thread != current {
+            let _ = AttachThreadInput(current, fg_thread, true);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if fg_thread != 0 && fg_thread != current {
+            let _ = AttachThreadInput(current, fg_thread, false);
+        }
+    }
+    for _ in 0..10 {
+        let title = foreground_title();
+        if title.to_lowercase().contains(&name.to_lowercase()) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(format!(
+        "window {name} is not in the foreground (foreground is {})",
+        foreground_title()
+    ))
+}
+
 fn list_windows_win() -> Vec<WindowInfo> {
     let mut state = EnumState {
         windows: Vec::new(),
@@ -393,52 +471,28 @@ impl crate::backend::Backend for WindowsBackend {
         if result.0 as isize <= 32 {
             return Err(format!("ShellExecuteW failed for {name}"));
         }
-        Ok(())
+        self.wait_for_window(name, 5.0)
     }
 
     fn focus_window(&mut self, name: &str) -> Result<(), String> {
-        let needle = name.to_lowercase();
-        let windows = list_windows_win();
-        let Some(target) = windows
-            .iter()
-            .find(|w| w.title.to_lowercase().contains(&needle))
-        else {
-            return Err(format!("no window matching {name}"));
-        };
-        let _ = target;
-        // Re-walk HWNDs to focus the match.
-        struct Find {
-            needle: String,
-            hwnd: HWND,
-        }
-        unsafe extern "system" fn find_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let state = &mut *(lparam.0 as *mut Find);
-            let mut buf = [0u16; 512];
-            let n = GetWindowTextW(hwnd, &mut buf);
-            if n > 0 {
-                let title = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
-                if title.contains(&state.needle) {
-                    state.hwnd = hwnd;
-                    return BOOL(0);
-                }
+        focus_named(name)
+    }
+
+    fn wait_for_window(&mut self, name: &str, timeout_s: f32) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(timeout_s.max(0.5));
+        let mut last = format!("window did not appear: {name}");
+        while std::time::Instant::now() < deadline {
+            match focus_named(name) {
+                Ok(()) => return Ok(()),
+                Err(err) => last = err,
             }
-            TRUE
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        let mut find = Find {
-            needle,
-            hwnd: HWND::default(),
-        };
-        unsafe {
-            let _ = EnumWindows(Some(find_proc), LPARAM(&mut find as *mut _ as isize));
-            if find.hwnd.0.is_null() {
-                return Err(format!("no window matching {name}"));
-            }
-            let _ = ShowWindow(find.hwnd, SW_RESTORE);
-            if !SetForegroundWindow(find.hwnd).as_bool() {
-                return Err("SetForegroundWindow failed".into());
-            }
-        }
-        Ok(())
+        Err(last)
+    }
+
+    fn foreground_title(&mut self) -> Result<String, String> {
+        Ok(foreground_title())
     }
 
     fn list_windows(&mut self) -> Result<Vec<WindowInfo>, String> {

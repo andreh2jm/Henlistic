@@ -21,8 +21,9 @@ fn update_settings(settings: Settings) -> Result<Settings, String> {
 }
 
 #[tauri::command]
-fn set_api_key(key: String) -> Result<bool, String> {
+fn set_api_key(app: AppHandle, key: String) -> Result<bool, String> {
     save_api_key(&key)?;
+    let _ = request(&app, "set_api_key", json!({"key": key}));
     Ok(api_key_present())
 }
 

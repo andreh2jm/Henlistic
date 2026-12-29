@@ -99,6 +99,9 @@ class Session:
         self.kill.trigger(reason)
         self._confirm_answer = False
         self._confirm_event.set()
+        from .logfile import write_log
+
+        write_log(f"stopped: {reason}")
         self.emit({"event": "log", "message": redact(f"stopped: {reason}")})
         return {"ok": True, "reason": reason}
 
@@ -120,6 +123,9 @@ class Session:
         confirm_id = secrets.token_hex(8)
         self._confirm_id = confirm_id
         self.pending_confirm = {"id": confirm_id, "action": action.summary(), "reason": reason}
+        from .logfile import write_log
+
+        write_log(f"confirm requested id={confirm_id} {action.summary()} ({reason})")
         self.emit({"event": "confirm", "id": confirm_id, "action": action.summary(), "reason": reason})
         ok = self._confirm_event.wait(self.settings.confirm_timeout_s)
         self.pending_confirm = None
@@ -128,6 +134,7 @@ class Session:
             return False
         if not ok:
             return None
+        write_log(f"confirm answered id={confirm_id} allow={self._confirm_answer}")
         return self._confirm_answer
 
     def run_task(self, task: str, *, dry_run: bool | None = None, force_mock: bool = False) -> dict[str, Any]:

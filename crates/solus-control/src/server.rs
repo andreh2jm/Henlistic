@@ -113,6 +113,10 @@ fn dispatch(req: &Request, backend: Arc<Mutex<Box<dyn Backend>>>) -> Value {
             }
         }
         "focus_window" => backend.focus_window(&req.name).map(|_| json!({"ok": true})),
+        "wait_for_window" => backend
+            .wait_for_window(&req.name, if req.timeout_s <= 0.0 { 5.0 } else { req.timeout_s })
+            .map(|_| json!({"ok": true})),
+        "foreground" => backend.foreground_title().map(|title| json!({"title": title})),
         "list_windows" => backend
             .list_windows()
             .map(|w| json!({"windows": w})),

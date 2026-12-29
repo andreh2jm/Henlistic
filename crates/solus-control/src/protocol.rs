@@ -22,6 +22,8 @@ pub struct Request {
     pub amount: i32,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub timeout_s: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
