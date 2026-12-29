@@ -158,6 +158,7 @@ class ControlClient:
                 buf += chunk
         if not buf:
             raise RuntimeError("control layer closed the connection")
+        # Callers treat a dead control process as a session stop.
         reply = json.loads(buf.decode("utf-8"))
         if reply.get("error"):
             raise RuntimeError(str(reply["error"]))

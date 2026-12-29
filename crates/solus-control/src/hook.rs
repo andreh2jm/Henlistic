@@ -19,6 +19,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         if down && info.vkCode == VK_ESCAPE.0 as u32 {
             if let Ok(mut state) = STATE.lock() {
                 if state.press(Instant::now()) {
+                    // Notify the parent (Tauri / brain) before leaving, then exit
+                    // so a lost control process is also treated as a stop.
+                    println!("STOP esc");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
                     std::process::exit(0);
                 }
             }

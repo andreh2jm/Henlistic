@@ -10,7 +10,8 @@ to `mcp.endpoint.json`. The token is never printed in the UI log.
 Authorization: Bearer <token from mcp.token>
 ```
 
-Requests without that header receive HTTP 401.
+Requests without that header receive HTTP 401, including `GET /health`.
+The server binds only to `127.0.0.1` and rejects other Host or Origin values.
 
 ## Methods
 

@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
+from .apps import has_shell_metacharacters, is_known_app, is_safe_app_name
+
 ConfirmFn = Callable[["Action", str], bool | None]
 
 RISKY_CLICK_WORDS = (
@@ -173,6 +175,13 @@ def classify(action: Action, task: str = "") -> Verdict:
         "hotkey",
     }:
         return Verdict("confirm", "terminal commands need confirmation", action)
+
+    if kind == "open_app":
+        app_name = action.app or action.target
+        if has_shell_metacharacters(app_name) or not is_safe_app_name(app_name):
+            return Verdict("deny", "app name contains rejected characters", action)
+        if not is_known_app(app_name):
+            return Verdict("confirm", "opening an unknown app needs confirmation", action)
 
     if kind in {"open_app", "focus_window"} and _contains_any(
         action.app or action.target, SYSTEM_SETTINGS

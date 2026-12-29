@@ -82,6 +82,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const logEl = $("log");
 const planEl = $("plan");
 const confirmBox = $("confirm");
+let pendingConfirmId: string | null = null;
 
 function appendLog(line: string) {
   if (logEl.textContent === "Waiting for the brain…") logEl.textContent = "";
@@ -124,11 +125,15 @@ $("shot").onclick = async () => {
 
 $("approve").onclick = async () => {
   confirmBox.hidden = true;
-  await invoke("brain_call", { method: "confirm", params: { allow: true } });
+  const id = pendingConfirmId;
+  pendingConfirmId = null;
+  await invoke("brain_call", { method: "confirm", params: { allow: true, id } });
 };
 $("deny").onclick = async () => {
   confirmBox.hidden = true;
-  await invoke("brain_call", { method: "confirm", params: { allow: false } });
+  const id = pendingConfirmId;
+  pendingConfirmId = null;
+  await invoke("brain_call", { method: "confirm", params: { allow: false, id } });
 };
 
 $("save").onclick = async () => {
@@ -169,9 +174,12 @@ await listen<Record<string, unknown>>("solus://event", (event) => {
       .map((step) => `<li>${String(step.kind)} ${String(step.app || step.target || step.keys || "")}</li>`)
       .join("");
   } else if (kind === "confirm") {
+    pendingConfirmId = String(payload.id || "");
     confirmBox.hidden = false;
     $("confirm-text").textContent = `${payload.reason}: ${payload.action}`;
   } else if (kind === "done") {
+    pendingConfirmId = null;
+    confirmBox.hidden = true;
     appendLog(`done: ${payload.summary}`);
     $("status").textContent = String(payload.summary || "done");
   } else if (kind === "error") {

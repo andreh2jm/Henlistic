@@ -75,6 +75,24 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         }
         control_port = parts[1].to_string();
         control_token = parts[2].to_string();
+        let watch_app = app.clone();
+        std::thread::spawn(move || {
+            for next in reader.lines().map_while(Result::ok) {
+                if next.starts_with("STOP") {
+                    let _ = request(
+                        &watch_app,
+                        "stop",
+                        json!({"reason": "Esc pressed twice"}),
+                    );
+                    break;
+                }
+            }
+            let _ = request(
+                &watch_app,
+                "control_lost",
+                json!({"reason": "control process exited"}),
+            );
+        });
         control_child = Some(child);
     }
 
@@ -111,6 +129,12 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| format!("failed to start Python brain ({e}). Install Python 3.11+ and pip install the brain."))?;
     let stdin = child.stdin.take().ok_or("brain stdin missing")?;
     let stdout = child.stdout.take().ok_or("brain stdout missing")?;
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for _ in reader.lines() {}
+        });
+    }
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);

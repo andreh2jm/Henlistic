@@ -1,52 +1,100 @@
-"""JSON-lines server the Tauri shell talks to on stdin/stdout."""
+"""JSON-lines server the Tauri shell talks to on stdin/stdout.
+
+`run_task` runs on a worker thread so `confirm`, `stop`, and `escape` stay
+readable while a task is waiting.
+"""
 
 from __future__ import annotations
 
 import json
 import sys
-from typing import Any
+import threading
+from collections.abc import Callable, Iterable
+from typing import Any, TextIO
 
 from .config import Settings, load_settings, save_settings
 from .mcp_server import serve_mcp
+from .redact import redact
 from .session import Session
 
+WriteFn = Callable[[dict[str, Any]], None]
 
-def _write(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+
+def _stdout_write(lock: threading.Lock) -> WriteFn:
+    def write(obj: dict[str, Any]) -> None:
+        line = json.dumps(obj) + "\n"
+        with lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+
+    return write
 
 
 def run_stdio() -> None:
     settings = load_settings()
     session = Session(settings=settings)
-    session.listeners.append(lambda event: _write(event))
+    lock = threading.Lock()
+    write = _stdout_write(lock)
+    session.listeners.append(write)
     httpd, token, port = serve_mcp(session)
-    _write({"event": "ready", "mcp_port": port, "dry_run": settings.dry_run})
-    # Token stays in the local file; never print it on the event stream.
+    write({"event": "ready", "mcp_port": port, "dry_run": settings.dry_run})
     _ = token
     try:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                _write({"event": "error", "message": "invalid json"})
-                continue
-            req_id = msg.get("id")
-            method = msg.get("method")
-            params = msg.get("params") or {}
-            try:
-                result = _handle(session, method, params)
-                _write({"id": req_id, "result": result})
-            except Exception as exc:  # noqa: BLE001
-                _write({"id": req_id, "error": str(exc)})
+        serve_lines(session, sys.stdin, write)
     finally:
         httpd.shutdown()
 
 
-def _handle(session: Session, method: str, params: dict[str, Any]) -> Any:
+def serve_lines(session: Session, infile: Iterable[str] | TextIO, write: WriteFn) -> None:
+    """Read JSON lines. Tasks run one at a time on a worker; other methods stay inline."""
+    worker: threading.Thread | None = None
+
+    def start_task(req_id: Any, params: dict[str, Any]) -> None:
+        nonlocal worker
+        if worker is not None and worker.is_alive():
+            write({"id": req_id, "error": "a task is already running"})
+            return
+
+        def job() -> None:
+            try:
+                dry = params.get("dry_run")
+                result = session.run_task(
+                    str(params.get("task") or ""),
+                    dry_run=None if dry is None else bool(dry),
+                )
+                write({"id": req_id, "result": result})
+            except Exception as exc:  # noqa: BLE001
+                write({"id": req_id, "error": redact(str(exc))})
+
+        worker = threading.Thread(target=job, name="solus-task", daemon=True)
+        worker.start()
+
+    for raw in infile:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            write({"event": "error", "message": "invalid json"})
+            continue
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        if method == "run_task":
+            start_task(req_id, params)
+            continue
+        try:
+            result = handle(session, method, params)
+            write({"id": req_id, "result": result})
+        except Exception as exc:  # noqa: BLE001
+            write({"id": req_id, "error": redact(str(exc))})
+
+    if worker is not None:
+        worker.join(timeout=5)
+
+
+def handle(session: Session, method: str, params: dict[str, Any]) -> Any:
     if method == "status":
         return session.status()
     if method == "screenshot":
@@ -54,8 +102,8 @@ def _handle(session: Session, method: str, params: dict[str, Any]) -> Any:
     if method == "stop":
         return session.stop(str(params.get("reason") or "ui stop"))
     if method == "confirm":
-        session.answer_confirm(bool(params.get("allow")))
-        return {"ok": True}
+        accepted = session.answer_confirm(bool(params.get("allow")), params.get("id"))
+        return {"ok": accepted}
     if method == "run_task":
         dry = params.get("dry_run")
         return session.run_task(str(params.get("task") or ""), dry_run=None if dry is None else bool(dry))
@@ -83,4 +131,6 @@ def _handle(session: Session, method: str, params: dict[str, Any]) -> Any:
         if fired:
             session.stop(session.kill.reason or "Esc pressed twice")
         return {"stopped": fired}
+    if method == "control_lost":
+        return session.stop(str(params.get("reason") or "control process exited"))
     raise ValueError(f"unknown method {method}")

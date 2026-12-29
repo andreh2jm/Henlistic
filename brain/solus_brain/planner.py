@@ -8,8 +8,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .apps import is_safe_app_name
 from .desktop import Desktop, Frame
 from .instant import parse_instant
+from .killswitch import KillSwitch
 from .models import FAST_SYSTEM, PLANNER_SYSTEM, ChatModel
 from .redact import redact, safe_action_for_log
 from .safety import Action, SessionGuard, Verdict, apply_confirmation, check_session, classify
@@ -99,6 +101,7 @@ class PlannerLoop:
         emit: EventFn | None = None,
         change_threshold: float = 1.5,
         use_fast_model: bool = True,
+        kill: KillSwitch | None = None,
     ):
         self.desktop = desktop
         self.model = model
@@ -111,6 +114,12 @@ class PlannerLoop:
         self.guard = SessionGuard(action_cap=action_cap, dry_run=dry_run)
         self.gate = ChangeGate(threshold=change_threshold)
         self.use_fast_model = use_fast_model
+        self.kill = kill
+
+    def halted(self) -> bool:
+        if self.kill is not None and self.kill.stopped:
+            self.guard.halt(self.kill.reason or "stopped")
+        return self.guard.stopped
 
     def _log(self, message: str) -> None:
         safe = redact(message)
@@ -146,6 +155,8 @@ class PlannerLoop:
                 {"role": "user", "content": user},
             ],
         )
+        if self.halted():
+            return []
         data = _extract_json(raw)
         steps = data.get("steps") or []
         actions = [bind_element(action_from_step(step), frame) for step in steps]
@@ -170,6 +181,10 @@ class PlannerLoop:
                 },
             ],
         )
+        if self.halted():
+            action.kind = "done"
+            action.reason = self.guard.stop_reason or "stopped"
+            return action
         try:
             data = _extract_json(raw)
         except (ValueError, json.JSONDecodeError):
@@ -200,7 +215,10 @@ class PlannerLoop:
         elif kind == "scroll":
             self.desktop.scroll(action.target or "down", int(action.text or 3))
         elif kind == "open_app":
-            self.desktop.open_app(action.app or action.target)
+            name = action.app or action.target
+            if not is_safe_app_name(name):
+                raise RuntimeError("app name rejected")
+            self.desktop.open_app(name)
         elif kind == "focus_window":
             self.desktop.focus_window(action.app or action.target)
         elif kind in {"screenshot", "wait", "done", "list_windows"}:
@@ -209,11 +227,15 @@ class PlannerLoop:
             raise RuntimeError(f"cannot execute {kind}")
 
     def run_action(self, action: Action, task: str) -> Verdict:
+        if self.halted():
+            return Verdict("deny", self.guard.stop_reason or "stopped", action)
         blocked = check_session(self.guard)
         if blocked:
             return blocked
         verdict = classify(action, task)
         verdict = apply_confirmation(verdict, self.confirm, dry_run=self.dry_run)
+        if self.halted():
+            return Verdict("deny", self.guard.stop_reason or "stopped", action)
         logged = safe_action_for_log(action.__dict__)
         if verdict.decision != "allow":
             self._log(f"denied: {action.summary()} ({verdict.reason})")
@@ -234,7 +256,15 @@ class PlannerLoop:
 
     def run(self, task: str) -> RunResult:
         self._log(f"task start dry_run={self.dry_run} cap={self.guard.action_cap}")
-        frame = self.observe()
+        if self.halted():
+            return RunResult(False, self.guard.stop_reason or "stopped", dry_run=self.dry_run, stopped=True)
+        try:
+            frame = self.observe()
+        except Exception as exc:  # noqa: BLE001
+            if self.kill is not None and "control layer closed" in str(exc):
+                self.kill.trigger("control process exited")
+            self._log(f"screenshot failed: {exc}")
+            return RunResult(False, redact(str(exc)), dry_run=self.dry_run, stopped=self.halted())
         instant = parse_instant(task)
         if instant:
             self._log(f"instant command: {instant.label}")
@@ -246,15 +276,19 @@ class PlannerLoop:
             except Exception as exc:  # noqa: BLE001 — surface a redacted planner error
                 self._log(f"planner error: {exc}")
                 return RunResult(False, redact(str(exc)), dry_run=self.dry_run)
+            if self.halted():
+                return RunResult(False, self.guard.stop_reason or "stopped", dry_run=self.dry_run, stopped=True)
         recorded: list[dict[str, Any]] = []
         for action in actions:
-            if self.guard.stopped:
+            if self.halted():
                 break
             if action.kind == "done":
                 recorded.append(safe_action_for_log(action.__dict__))
                 break
             if not instant:
                 action = self.refine(action, frame)
+                if self.halted():
+                    break
             verdict = self.run_action(action, task)
             recorded.append(
                 {
@@ -271,9 +305,15 @@ class PlannerLoop:
                     dry_run=self.dry_run,
                     stopped=self.guard.stopped,
                 )
-            frame = self.observe()
+            try:
+                frame = self.observe()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"screenshot failed: {exc}")
+                return RunResult(False, redact(str(exc)), recorded, dry_run=self.dry_run, stopped=self.halted())
         summary = "dry-run complete" if self.dry_run else "task complete"
-        if self.guard.stopped:
-            summary = self.guard.stop_reason
+        if self.halted():
+            summary = self.guard.stop_reason or "stopped"
+            self._log(summary)
+            return RunResult(False, summary, recorded, dry_run=self.dry_run, stopped=True)
         self._log(summary)
-        return RunResult(True, summary, recorded, dry_run=self.dry_run, stopped=self.guard.stopped)
+        return RunResult(True, summary, recorded, dry_run=self.dry_run, stopped=False)

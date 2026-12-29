@@ -30,24 +30,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE,
 };
 
-pub struct WindowsBackend {
-    _com_ready: bool,
+pub struct WindowsBackend;
+
+fn ensure_com() -> Result<(), String> {
+    // Initialise COM on the thread that will call UI Automation.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if hr.is_ok() {
+        return Ok(());
+    }
+    // Already initialised on this thread is fine.
+    if hr.0 as u32 == 0x80010106 {
+        return Ok(());
+    }
+    Err(format!("CoInitializeEx failed: {hr:?}"))
 }
 
-impl Default for WindowsBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WindowsBackend {
-    pub fn new() -> Self {
-        let ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        Self { _com_ready: ready }
-    }
-
-    fn uia() -> Option<IUIAutomation> {
-        unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() }
+fn uia() -> Result<IUIAutomation, String> {
+    ensure_com()?;
+    unsafe {
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("UIA init failed: {e}"))
     }
 }
 
@@ -105,6 +107,16 @@ unsafe fn capture_rgb() -> Result<(i32, i32, Vec<u8>), String> {
     Ok((width, height, rgb))
 }
 
+fn launch_target(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "notepad" => "notepad.exe".into(),
+        "calculator" | "calc" => "calc.exe".into(),
+        "explorer" | "file explorer" => "explorer.exe".into(),
+        "paint" | "mspaint" => "mspaint.exe".into(),
+        other => other.to_string(),
+    }
+}
+
 fn role_name(id: i32) -> String {
     if id == UIA_EditControlTypeId.0 {
         "edit".into()
@@ -115,63 +127,72 @@ fn role_name(id: i32) -> String {
     }
 }
 
-impl WindowsBackend {
-    fn elements(&self) -> Vec<Element> {
-        let Some(uia) = Self::uia() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        unsafe {
-            let Ok(root) = uia.GetRootElement() else {
-                return out;
-            };
-            let Ok(cond) = uia.CreateTrueCondition() else {
-                return out;
-            };
-            let Ok(found) = root.FindAll(TreeScope_Descendants, &cond) else {
-                return out;
-            };
-            let len = found.Length().unwrap_or(0).min(400);
-            for i in 0..len {
-                let Ok(el) = found.GetElement(i) else {
-                    continue;
-                };
-                let name = el
-                    .CurrentName()
-                    .ok()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default();
-                let role_id = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
-                let secure = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-                let rect = el.CurrentBoundingRectangle().unwrap_or(RECT::default());
-                let w = (rect.right - rect.left).max(0);
-                let h = (rect.bottom - rect.top).max(0);
-                if w == 0 || h == 0 {
-                    continue;
-                }
-                if name.is_empty() && !secure {
-                    continue;
-                }
-                out.push(Element {
-                    name: if secure { "Password".into() } else { name },
-                    role: if secure {
-                        "password".into()
-                    } else {
-                        role_name(role_id)
-                    },
-                    x: rect.left,
-                    y: rect.top,
-                    w,
-                    h,
-                    secure,
-                });
-                if out.len() >= 80 {
-                    break;
-                }
+fn elements() -> Result<Vec<Element>, String> {
+    let uia = uia()?;
+    let mut out = Vec::new();
+    unsafe {
+        let root = uia
+            .GetRootElement()
+            .map_err(|e| format!("UIA root failed: {e}"))?;
+        let cond = uia
+            .CreateTrueCondition()
+            .map_err(|e| format!("UIA condition failed: {e}"))?;
+        let found = root
+            .FindAll(TreeScope_Descendants, &cond)
+            .map_err(|e| format!("UIA search failed: {e}"))?;
+        let len = found
+            .Length()
+            .map_err(|e| format!("UIA length failed: {e}"))?;
+        for i in 0..len {
+            let el = found
+                .GetElement(i)
+                .map_err(|e| format!("UIA element failed: {e}"))?;
+            let secure = el
+                .CurrentIsPassword()
+                .map_err(|e| format!("password check failed: {e}"))?
+                .as_bool();
+            let name = el
+                .CurrentName()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            let role_id = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let rect = el.CurrentBoundingRectangle().unwrap_or(RECT::default());
+            let w = (rect.right - rect.left).max(0);
+            let h = (rect.bottom - rect.top).max(0);
+            if w == 0 || h == 0 {
+                continue;
             }
+            if name.is_empty() && !secure {
+                continue;
+            }
+            out.push(Element {
+                name: if secure { "Password".into() } else { name },
+                role: if secure {
+                    "password".into()
+                } else {
+                    role_name(role_id)
+                },
+                x: rect.left,
+                y: rect.top,
+                w,
+                h,
+                secure,
+            });
         }
-        out
     }
+    Ok(out)
+}
+
+fn black_frame(width: i32, height: i32) -> Result<ScreenshotReply, String> {
+    let rgb = vec![0u8; (width.max(1) * height.max(1) * 3) as usize];
+    let png = encode_png(width.max(1) as u32, height.max(1) as u32, &rgb)?;
+    Ok(ScreenshotReply {
+        width: width.max(1),
+        height: height.max(1),
+        png_b64: base64::engine::general_purpose::STANDARD.encode(png),
+        elements: Vec::new(),
+        windows: Vec::new(),
+    })
 }
 
 struct EnumState {
@@ -273,7 +294,10 @@ fn send_unicode(ch: u16, up: bool) {
 impl crate::backend::Backend for WindowsBackend {
     fn screenshot(&mut self) -> Result<ScreenshotReply, String> {
         let (width, height, mut rgb) = unsafe { capture_rgb()? };
-        let elements = self.elements();
+        let elements = match elements() {
+            Ok(elements) => elements,
+            Err(_) => return black_frame(width, height),
+        };
         black_out(&mut rgb, width, height, &elements);
         let png = encode_png(width as u32, height as u32, &rgb)?;
         Ok(ScreenshotReply {
@@ -351,10 +375,24 @@ impl crate::backend::Backend for WindowsBackend {
     }
 
     fn open_app(&mut self, name: &str) -> Result<(), String> {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", name])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        if !crate::server::safe_app_name(name) {
+            return Err("app name rejected".into());
+        }
+        let target = launch_target(name);
+        let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            windows::Win32::UI::Shell::ShellExecuteW(
+                HWND::default(),
+                windows::core::w!("open"),
+                windows::core::PCWSTR(wide.as_ptr()),
+                windows::core::PCWSTR::null(),
+                windows::core::PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err(format!("ShellExecuteW failed for {name}"));
+        }
         Ok(())
     }
 

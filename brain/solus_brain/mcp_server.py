@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .config import data_dir
+from .redact import redact
 from .session import Session
 
 TOOLS = [
@@ -99,7 +100,7 @@ class McpApp:
             return {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
-                "error": {"code": -32000, "message": str(exc)},
+                "error": {"code": -32000, "message": redact(str(exc))},
             }
 
     def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
@@ -131,12 +132,11 @@ class McpApp:
             if not task:
                 raise ValueError("task is required")
             dry = args.get("dry_run")
-            # Default MCP runs to dry-run. Live mode still honors confirmations;
-            # with no UI answer the gate denies.
-            if dry is None:
-                dry_flag = True if self.session.settings.dry_run else None
+            # MCP may force dry-run on. It may never force live mode.
+            if self.session.settings.dry_run or dry is True or dry is None:
+                dry_flag = True
             else:
-                dry_flag = bool(dry)
+                dry_flag = False
             body = self.session.run_task(task, dry_run=dry_flag)
         else:
             raise ValueError(f"unknown tool {name}")
@@ -144,7 +144,7 @@ class McpApp:
 
 
 def serve_mcp(session: Session, host: str = "127.0.0.1", port: int = 0) -> tuple[ThreadingHTTPServer, str, int]:
-    if host not in {"127.0.0.1", "localhost"}:
+    if host != "127.0.0.1":
         raise ValueError("MCP binds to 127.0.0.1 only")
     token = load_or_create_token()
     app = McpApp(session, token)
@@ -158,8 +158,27 @@ def serve_mcp(session: Session, host: str = "127.0.0.1", port: int = 0) -> tuple
             self.send_header("WWW-Authenticate", "Bearer")
             self.end_headers()
 
+        def _local_request(self) -> bool:
+            host = (self.headers.get("Host") or "").split("%")[0]
+            hostname = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+            if hostname != "127.0.0.1":
+                return False
+            origin = self.headers.get("Origin")
+            if origin:
+                parsed = urlparse(origin)
+                if parsed.hostname != "127.0.0.1":
+                    return False
+            return True
+
         def do_GET(self) -> None:
+            if not self._local_request():
+                self.send_response(403)
+                self.end_headers()
+                return
             if urlparse(self.path).path == "/health":
+                if not app.authorized(self.headers.get("Authorization")):
+                    self._unauthorized()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -169,6 +188,10 @@ def serve_mcp(session: Session, host: str = "127.0.0.1", port: int = 0) -> tuple
             self.end_headers()
 
         def do_POST(self) -> None:
+            if not self._local_request():
+                self.send_response(403)
+                self.end_headers()
+                return
             if not app.authorized(self.headers.get("Authorization")):
                 self._unauthorized()
                 return

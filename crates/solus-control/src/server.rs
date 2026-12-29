@@ -5,9 +5,24 @@ use crate::protocol::Request;
 use crate::redact::redact_request_for_log;
 use rand::RngCore;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+
+const MAX_REQUEST_LINE: u64 = 1_048_576;
+
+pub fn tokens_equal(got: &str, expected: &str) -> bool {
+    let a = got.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 pub fn random_token() -> String {
     let mut bytes = [0u8; 24];
@@ -43,17 +58,31 @@ fn handle_client(
     token: &str,
     backend: Arc<Mutex<Box<dyn Backend>>>,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(stream.try_clone()?.take(MAX_REQUEST_LINE));
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(req) if req.token == token => dispatch(&req, backend),
-        Ok(_) => json!({"error": "unauthorized"}),
-        Err(e) => json!({"error": format!("bad request: {e}")}),
+    let reply = if line.len() as u64 >= MAX_REQUEST_LINE && !line.ends_with('\n') {
+        json!({"error": "request too large"})
+    } else {
+        match serde_json::from_str::<Request>(&line) {
+            Ok(req) if tokens_equal(&req.token, token) => dispatch(&req, backend),
+            Ok(_) => json!({"error": "unauthorized"}),
+            Err(e) => json!({"error": format!("bad request: {e}")}),
+        }
     };
     let mut stream = stream;
     writeln!(stream, "{reply}")?;
     Ok(())
+}
+
+pub fn safe_app_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 60 {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '`' | '$' | ';' | '\n' | '\r' | '"' | '\'')
+    })
 }
 
 fn dispatch(req: &Request, backend: Arc<Mutex<Box<dyn Backend>>>) -> Value {
@@ -76,7 +105,13 @@ fn dispatch(req: &Request, backend: Arc<Mutex<Box<dyn Backend>>>) -> Value {
                 if req.amount == 0 { 3 } else { req.amount },
             )
             .map(|_| json!({"ok": true})),
-        "open_app" => backend.open_app(&req.name).map(|_| json!({"ok": true})),
+        "open_app" => {
+            if !safe_app_name(&req.name) {
+                Err("app name rejected".into())
+            } else {
+                backend.open_app(&req.name).map(|_| json!({"ok": true}))
+            }
+        }
         "focus_window" => backend.focus_window(&req.name).map(|_| json!({"ok": true})),
         "list_windows" => backend
             .list_windows()

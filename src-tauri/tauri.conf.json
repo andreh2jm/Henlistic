@@ -36,7 +36,10 @@
       "icons/icon.png"
     ],
     "resources": {
-      "../brain/solus_brain": "brain/solus_brain"
+      "../brain/solus_brain": "brain/solus_brain",
+      "../LICENSE": "LICENSE",
+      "../NOTICE": "NOTICE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
     },
     "externalBin": ["solus-control"],
     "category": "Productivity",

@@ -81,7 +81,7 @@ pub fn apply_blackout(rgb: &mut [u8], width: i32, height: i32, elements: &[Eleme
 pub fn native_backend() -> Box<dyn Backend> {
     #[cfg(windows)]
     {
-        Box::new(crate::windows_backend::WindowsBackend::default())
+        Box::new(crate::windows_backend::WindowsBackend)
     }
     #[cfg(not(windows))]
     {

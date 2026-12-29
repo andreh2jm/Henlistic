@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .apps import is_safe_app_name
 from .safety import Action
 
 _POLITE = re.compile(
@@ -29,7 +30,7 @@ _CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(.+))?$", re.IGNORECA
 _SCROLL = re.compile(r"^scroll(?:\s+(up|down))?(?:\s+(\d{1,2}))?$", re.IGNORECASE)
 _SCREENSHOT = re.compile(r"^(?:screenshot|capture(?:\s+the)?\s+screen)$", re.IGNORECASE)
 
-_APP_NAME = re.compile(r"^[\w .'&+~/-]{1,60}$")
+_APP_NAME = re.compile(r"^[\w .+\-/]{1,60}$")
 
 
 @dataclass
@@ -59,14 +60,14 @@ def parse_instant(text: str) -> InstantMatch | None:
     m = _OPEN.match(phrase)
     if m:
         name = m.group(1).strip().strip("\"'")
-        if _APP_NAME.match(name) and " and " not in name.lower():
+        if _APP_NAME.match(name) and is_safe_app_name(name) and " and " not in name.lower():
             return InstantMatch([Action(kind="open_app", app=name, target=name)], f"open {name}")
         return None
 
     m = _FOCUS.match(phrase)
     if m:
         name = m.group(1).strip().strip("\"'")
-        if _APP_NAME.match(name):
+        if _APP_NAME.match(name) and is_safe_app_name(name):
             return InstantMatch(
                 [Action(kind="focus_window", app=name, target=name)],
                 f"focus {name}",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import secrets
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -27,7 +28,7 @@ class Session:
         confirm: ConfirmFn | None = None,
     ):
         self.settings = settings or load_settings()
-        spawn_control_if_needed()
+        self._control_proc = spawn_control_if_needed()
         self.desktop = desktop or resolve_desktop()
         self.model = model or XaiClient(self.settings)
         self.confirm = confirm
@@ -39,7 +40,17 @@ class Session:
         self.pending_confirm: dict[str, Any] | None = None
         self._confirm_event = threading.Event()
         self._confirm_answer: bool | None = None
+        self._confirm_id: str | None = None
         self.listeners: list[Callable[[dict[str, Any]], None]] = []
+        if self._control_proc is not None:
+            threading.Thread(target=self._watch_control, name="solus-control-watch", daemon=True).start()
+
+    def _watch_control(self) -> None:
+        proc = self._control_proc
+        if proc is None:
+            return
+        proc.wait()
+        self.stop("control process exited")
 
     def emit(self, event: dict[str, Any]) -> None:
         if event.get("event") == "log":
@@ -86,24 +97,35 @@ class Session:
 
     def stop(self, reason: str = "stop requested") -> dict[str, Any]:
         self.kill.trigger(reason)
-        self.running = False
         self._confirm_answer = False
         self._confirm_event.set()
         self.emit({"event": "log", "message": redact(f"stopped: {reason}")})
         return {"ok": True, "reason": reason}
 
-    def answer_confirm(self, allow: bool) -> None:
+    def answer_confirm(self, allow: bool, confirm_id: str | None = None) -> bool:
+        pending = self.pending_confirm
+        if pending is None:
+            return False
+        if confirm_id is not None and pending.get("id") != confirm_id:
+            return False
         self._confirm_answer = bool(allow)
         self._confirm_event.set()
+        return True
 
     def _confirm(self, action: Action, reason: str) -> bool | None:
         if self.confirm is not None:
             return self.confirm(action, reason)
-        self.pending_confirm = {"action": action.summary(), "reason": reason}
-        self.emit({"event": "confirm", "action": action.summary(), "reason": reason})
         self._confirm_event.clear()
+        self._confirm_answer = None
+        confirm_id = secrets.token_hex(8)
+        self._confirm_id = confirm_id
+        self.pending_confirm = {"id": confirm_id, "action": action.summary(), "reason": reason}
+        self.emit({"event": "confirm", "id": confirm_id, "action": action.summary(), "reason": reason})
         ok = self._confirm_event.wait(self.settings.confirm_timeout_s)
         self.pending_confirm = None
+        self._confirm_id = None
+        if self.kill.stopped:
+            return False
         if not ok:
             return None
         return self._confirm_answer
@@ -136,14 +158,9 @@ class Session:
             emit=self.emit,
             change_threshold=self.settings.change_threshold,
             use_fast_model=True,
+            kill=self.kill,
         )
-
-        def watch() -> None:
-            if self.kill.stopped:
-                loop.guard.halt(self.kill.reason or "stopped")
-
         try:
-            watch()
             result = loop.run(task)
             if self.kill.stopped:
                 result.stopped = True
