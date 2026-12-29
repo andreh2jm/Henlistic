@@ -18,7 +18,7 @@ root.innerHTML = `
         <span>Henlistic · Phase 1 Windows MVP</span>
       </div>
       <div class="pills">
-        <div class="pill on" id="dry-pill">Dry-run on</div>
+        <div class="pill on" id="dry-pill">Test mode on</div>
         <div class="pill" id="key-pill">No API key</div>
       </div>
     </header>
@@ -63,7 +63,7 @@ root.innerHTML = `
             <label for="cap">Action cap</label>
             <input id="cap" type="number" min="1" max="200" />
           </div>
-          <label><input id="dry" type="checkbox" checked /> Dry-run (show actions without executing)</label>
+          <label class="check"><input id="dry" type="checkbox" checked /> Test mode (show actions without doing them)</label>
           <div class="row">
             <button id="save">Save settings</button>
           </div>
@@ -92,7 +92,7 @@ function appendLog(line: string) {
 
 function setDry(on: boolean) {
   const pill = $("dry-pill");
-  pill.textContent = on ? "Dry-run on" : "Live mode";
+  pill.textContent = on ? "Test mode on" : "Live mode";
   pill.className = on ? "pill on" : "pill live";
   ($("dry") as HTMLInputElement).checked = on;
 }
@@ -134,6 +134,10 @@ $("deny").onclick = async () => {
   const id = pendingConfirmId;
   pendingConfirmId = null;
   await invoke("brain_call", { method: "confirm", params: { allow: false, id } });
+};
+
+($("dry") as HTMLInputElement).onchange = () => {
+  setDry(($("dry") as HTMLInputElement).checked);
 };
 
 $("save").onclick = async () => {
